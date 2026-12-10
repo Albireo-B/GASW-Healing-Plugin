@@ -37,10 +37,8 @@ import fr.insalyon.creatis.gasw.bean.*;
 import fr.insalyon.creatis.gasw.dao.*;
 import fr.insalyon.creatis.gasw.execution.*;
 import fr.insalyon.creatis.gasw.plugin.listener.healing.HealingConfiguration;
-import fr.insalyon.creatis.gasw.plugin.ExecutorPlugin;
 
 import java.util.*;
-import java.util.stream.IntStream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -312,7 +310,8 @@ public class CommandState {
 
     private void computeJobErrorRate() throws DAOException {
         JobDAO jobDAO = DAOFactory.getDAOFactory().getJobDAO();
-        this.jobErrorRate = 100.0 * jobDAO.getFailedByCommand(this.command).size() / jobDAO.getJobsByCommand(this.command).size();
+        long totalJobs = jobDAO.getJobsByCommand(command).size();
+        this.jobErrorRate = 100.0 * jobDAO.getFailedByCommand(command).size() / totalJobs;
         logger.info("Updated the jobErrorRate to {}", this.jobErrorRate);
 
     }
@@ -327,7 +326,7 @@ public class CommandState {
                 failures++;
             }
         }
-        this.invocationPartialErrorRate = 100.0 * failures / invocationIDs.size();
+        this.invocationPartialErrorRate = invocationIDs.isEmpty() ? 0.0 : 100.0 * failures / invocationIDs.size();
         logger.info("Updated the invocationPartialErrorRate to {}", this.invocationPartialErrorRate);
 
     }
@@ -400,12 +399,6 @@ public class CommandState {
                 for (Job job : failedJobs) {
                     GaswStatus jobStatus = job.getStatus();
                     if ((jobStatus == GaswStatus.ERROR_HELD) || (jobStatus == GaswStatus.STALLED_HELD)) {
-                        // Try resource fallback first
-                        if (tryResourceFallback(job, invocationID)) {
-                            continue;
-                        }
-
-                        // If no fallback available, mark as final error/stalled
                         GaswStatus newStatus = GaswStatus.ERROR;
                         GaswExitCode exitCode = GaswExitCode.EXECUTION_FAILED;
                         if (jobStatus == GaswStatus.STALLED_HELD) {
@@ -435,71 +428,6 @@ public class CommandState {
             logger.error("Error handling held job: ", ex);
         }
     }
-
-    private boolean tryResourceFallback(Job job, int invocationID) throws DAOException {
-        try {
-            List<AbstractMap.SimpleEntry<String, String>> fallbackResources = GaswConfiguration.getInstance().getFallbackResources();
-            if (fallbackResources == null || fallbackResources.isEmpty()) {
-                logger.info("No fallback resources configured");
-                return false;
-            }
-
-            // Derive current resource index from current configPath, -1 means primary executor with default './conf' folder
-            String currentConfigDir = GaswConfiguration.getInstance().getConfigDir();
-            int currentResourceIndex = IntStream.range(0, fallbackResources.size())
-                    .filter(i -> {
-                        String expectedDir = "./conf-" + fallbackResources.get(i).getValue().toLowerCase();
-                        return expectedDir.equalsIgnoreCase(currentConfigDir);
-                    })
-                    .findFirst()
-                    .orElse(-1);
-
-            if (currentResourceIndex >= fallbackResources.size() - 1) {
-                logger.info("No more fallback resources available for invocation {}", invocationID);
-                return false;
-            }
-
-            // Move to next resource
-            Map.Entry<String, String> nextResource = fallbackResources.get(currentResourceIndex + 1);
-            String nextResourceType = nextResource.getKey();
-            if (nextResourceType == null || nextResourceType.isEmpty()) {
-                logger.warn("Cannot switch to resource - executor type is missing");
-                return false;
-            }
-
-            // Get the next resource config path
-            String nextResourceConfigPath = nextResource.getValue();
-            if (nextResourceConfigPath == null || nextResourceConfigPath.isEmpty()) {
-                logger.error("Could not find resource config path for executor {}", nextResourceType);
-                return false;
-            }
-
-            ExecutorPlugin currentExecutor = GaswConfiguration.getInstance().getExecutorPlugins()
-                    .stream()
-                    .filter(e -> e.getName().equalsIgnoreCase(job.getExecutor()))
-                    .findFirst()
-                    .orElse(null);
-            if (currentExecutor == null) {
-                logger.error("Could not find executor plugin for {}", job.getExecutor());
-                return false;
-            }
-
-            GaswInput gaswInput = currentExecutor.getGaswInput();
-            String jobId = gaswInput.getApplicationName().replace(' ', '_') + "-" + System.nanoTime() + ".sh";
-            gaswInput.setJobId(jobId);
-            String nextConfDir = "./conf-" + nextResourceConfigPath.toLowerCase();
-            logger.info("Switched job from executor {} to {}, with config directory {}", currentExecutor.getName().toUpperCase(), nextResourceType, nextConfDir);
-            GaswConfiguration.getInstance().terminate(false);
-            GaswConfiguration.getInstance().reloadGasw(nextConfDir);
-            // Resubmit job with same parameters
-            Gasw.getInstance().submit(gaswInput);
-            return true;
-        } catch (GaswException ex) {
-            logger.error("Error trying resource fallback for job {}: ", job.getId(), ex);
-            return false;
-        }
-    }
-
     public void terminate() {
 
         this.stop = true;
